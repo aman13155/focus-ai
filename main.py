@@ -1,177 +1,231 @@
 
-import gc
 import io
-from pathlib import Path
+import os
+import uuid
 
 import numpy as np
 import torch
+import torch.nn as nn
+
 from PIL import Image
+from torchvision.models.segmentation import deeplabv3_resnet50
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
-from torchvision.models.segmentation import deeplabv3_resnet50
-from torchvision.transforms.functional import to_tensor, normalize
+from torchvision import transforms
+
 
 # --------------------------------------------------
-# CONFIGURATION
+# Configuration
 # --------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "model.pth"
-DEVICE = torch.device("cpu")
+
+MODEL_PATH = os.getenv("MODEL_PATH", "best_model.pth")
 IMAGE_SIZE = 256
+THRESHOLD = 0.5
+MAX_UPLOAD_SIZE = 12 * 1024 * 1024
+MAX_IMAGE_PIXELS = 8_000_000
+
+DEVICE = torch.device("cpu")
+
+app = FastAPI(title="FOCUS Fetal Ultrasound Segmentation")
 
 torch.set_num_threads(1)
-torch.set_num_interop_threads(1)
 
-app = FastAPI(title="FOCUS Ultrasound Segmentation")
+RESULTS = {}
+
 
 # --------------------------------------------------
-# MODEL
+# Model
 # --------------------------------------------------
+
 model = deeplabv3_resnet50(
     weights=None,
     weights_backbone=None,
-    num_classes=2
+    num_classes=2,
+    aux_loss=None
 )
 
-if not MODEL_PATH.exists():
-    raise RuntimeError(f"Model checkpoint missing: {MODEL_PATH}")
+if not os.path.exists(MODEL_PATH):
+    raise RuntimeError(
+        f"Checkpoint not found: {MODEL_PATH}. "
+        "Set MODEL_PATH to your trained checkpoint."
+    )
 
 checkpoint = torch.load(
     MODEL_PATH,
-    map_location="cpu",
+    map_location=DEVICE,
     weights_only=False
 )
 
-if isinstance(checkpoint, dict):
-    if "model_state_dict" in checkpoint:
-        state_dict = checkpoint["model_state_dict"]
-    elif "state_dict" in checkpoint:
-        state_dict = checkpoint["state_dict"]
-    else:
-        state_dict = checkpoint
+if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+    state_dict = checkpoint["model_state_dict"]
 else:
-    raise RuntimeError("Unsupported checkpoint format")
-
-if any(k.startswith("module.") for k in state_dict):
-    state_dict = {
-        k.replace("module.", "", 1): v
-        for k, v in state_dict.items()
-    }
+    state_dict = checkpoint
 
 model.load_state_dict(state_dict)
-
-del checkpoint, state_dict
-gc.collect()
-
 model.to(DEVICE)
 model.eval()
 
-# --------------------------------------------------
-# PREPROCESS
-# --------------------------------------------------
-def preprocess(image):
-    original_size = image.size
 
-    resized = image.resize(
+# --------------------------------------------------
+# Preprocessing
+# --------------------------------------------------
+
+preprocess = transforms.Compose([
+    transforms.Resize(
         (IMAGE_SIZE, IMAGE_SIZE),
-        Image.Resampling.BILINEAR
-    )
-
-    tensor = to_tensor(resized)
-
-    tensor = normalize(
-        tensor,
+        interpolation=transforms.InterpolationMode.BILINEAR
+    ),
+    transforms.ToTensor(),
+    transforms.Normalize(
         mean=[0.485, 0.456, 0.406],
         std=[0.229, 0.224, 0.225]
     )
-
-    return tensor.unsqueeze(0), original_size
+])
 
 
 # --------------------------------------------------
-# INFERENCE
+# Inference
 # --------------------------------------------------
-def predict_mask(image):
-    tensor, original_size = preprocess(image)
+
+def predict_masks(image: Image.Image):
+
+    original_size = image.size
+
+    input_tensor = preprocess(image).unsqueeze(0).to(DEVICE)
 
     with torch.inference_mode():
-        output = model(tensor)["out"]
+        output = model(input_tensor)["out"]
 
-        output = torch.nn.functional.interpolate(
-            output,
+        # Two independent binary channels:
+        # Channel 0 = Cardiac
+        # Channel 1 = Thorax
+        probabilities = torch.sigmoid(output)[0]
+
+        probabilities = torch.nn.functional.interpolate(
+            probabilities.unsqueeze(0),
             size=(original_size[1], original_size[0]),
             mode="bilinear",
             align_corners=False
-        )
+        )[0]
 
-        prediction = output.argmax(dim=1)[0]
-        prediction = prediction.cpu().numpy().astype(np.uint8)
+        probabilities = probabilities.cpu().numpy()
 
-    # Binary 2-class model:
-    # 0 = background
-    # 1 = foreground
-    foreground = (prediction == 1).astype(np.uint8) * 255
+    cardiac_mask = (
+        probabilities[0] >= THRESHOLD
+    ).astype(np.uint8) * 255
 
-    return foreground
+    thorax_mask = (
+        probabilities[1] >= THRESHOLD
+    ).astype(np.uint8) * 255
+
+    return cardiac_mask, thorax_mask
 
 
 # --------------------------------------------------
-# IMAGE HELPERS
+# Mask and overlay generation
 # --------------------------------------------------
-def array_to_png(array):
+
+def mask_to_png(mask):
+
+    image = Image.fromarray(mask.astype(np.uint8), mode="L")
+
     buffer = io.BytesIO()
-    Image.fromarray(array).save(buffer, format="PNG")
+    image.save(buffer, format="PNG")
     buffer.seek(0)
+
     return buffer
 
 
-def create_overlay(original, mask):
-    original_array = np.asarray(original.convert("RGB")).astype(np.float32)
+def create_overlay(image, cardiac_mask, thorax_mask):
 
-    overlay = original_array.copy()
-    region = mask > 0
+    base = np.asarray(image.convert("RGB")).astype(np.float32)
 
-    red = np.array([255, 45, 55], dtype=np.float32)
+    cardiac = cardiac_mask > 0
+    thorax = thorax_mask > 0
 
-    overlay[region] = (
-        0.55 * original_array[region]
-        + 0.45 * red
+    # Cardiac: red
+    # Thorax: green
+    # Overlap: naturally appears yellow
+    colors = np.zeros_like(base)
+
+    colors[cardiac] = [255, 40, 40]
+    colors[thorax] = [40, 255, 80]
+    colors[cardiac & thorax] = [255, 230, 0]
+
+    combined = cardiac | thorax
+
+    alpha = 0.45
+
+    base[combined] = (
+        (1 - alpha) * base[combined]
+        + alpha * colors[combined]
     )
 
-    return np.clip(overlay, 0, 255).astype(np.uint8)
+    base = np.clip(base, 0, 255).astype(np.uint8)
+
+    return Image.fromarray(base, mode="RGB")
 
 
-async def read_upload(file):
-    if not file.content_type or not file.content_type.startswith("image/"):
+def image_to_png(image):
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    buffer.seek(0)
+
+    return buffer
+
+
+# --------------------------------------------------
+# Upload handling
+# --------------------------------------------------
+
+async def read_upload(file: UploadFile):
+
+    contents = await file.read()
+
+    if not contents:
+        raise HTTPException(400, "Uploaded file is empty.")
+
+    if len(contents) > MAX_UPLOAD_SIZE:
         raise HTTPException(
-            status_code=400,
-            detail="Please upload a valid image."
+            413,
+            "Image exceeds the 12 MB upload limit."
         )
 
     try:
-        content = await file.read()
-        image = Image.open(io.BytesIO(content)).convert("RGB")
-        return image
+        image = Image.open(io.BytesIO(contents))
+        image.load()
+        image = image.convert("RGB")
     except Exception:
         raise HTTPException(
-            status_code=400,
-            detail="Unable to read uploaded image."
+            400,
+            "Please upload a valid PNG, JPG, or JPEG image."
         )
 
+    width, height = image.size
+
+    if width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            413,
+            "Image resolution is too large."
+        )
+
+    return image
+
 
 # --------------------------------------------------
-# HOMEPAGE
+# Frontend
 # --------------------------------------------------
-@app.get("/", response_class=HTMLResponse)
-async def home():
-    return """
+
+HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-<title>FOCUS | Ultrasound Segmentation</title>
+<title>FOCUS | Fetal Cardiac Segmentation</title>
 
 <style>
 * {
@@ -180,223 +234,243 @@ async def home():
 
 body {
     margin: 0;
-    padding: 35px 16px;
-    background: #0b1220;
-    color: #edf4ff;
-    font-family: Arial, sans-serif;
-}
-
-.container {
-    max-width: 1050px;
-    margin: auto;
+    font-family: Inter, Arial, sans-serif;
+    background: #07111f;
+    color: #e8f0ff;
 }
 
 header {
-    text-align: center;
-    margin-bottom: 32px;
+    padding: 28px 7%;
+    border-bottom: 1px solid #20334b;
+    background: #0b1728;
 }
 
-.logo {
-    font-size: 38px;
-    font-weight: bold;
-    color: #35e0bd;
-    letter-spacing: 5px;
+header h1 {
+    margin: 0;
+    letter-spacing: 2px;
 }
 
-.subtitle {
-    color: #a8b7cc;
+header p {
+    color: #91a7c4;
+}
+
+main {
+    width: 90%;
+    max-width: 1150px;
+    margin: 40px auto;
 }
 
 .panel {
-    background: #172338;
-    border: 1px solid #293b56;
-    border-radius: 18px;
-    padding: 28px;
-    margin-bottom: 24px;
+    background: #101e31;
+    padding: 26px;
+    border: 1px solid #243951;
+    border-radius: 16px;
+    margin-bottom: 25px;
 }
 
-.upload {
-    text-align: center;
+input, button {
+    padding: 13px;
+    border-radius: 8px;
+    border: 0;
 }
 
-input[type=file] {
+input {
     max-width: 100%;
-    padding: 14px;
-    margin: 18px 0;
-    background: #0e192b;
-    border-radius: 10px;
+    background: #eaf1fa;
 }
 
 button {
-    padding: 14px 24px;
-    background: #24d2ae;
-    color: #061b18;
-    border: none;
-    border-radius: 10px;
+    background: #54d6b2;
+    color: #06121c;
     font-weight: bold;
     cursor: pointer;
-}
-
-button:hover {
-    background: #4be8c9;
-}
-
-button:disabled {
-    opacity: 0.6;
-    cursor: wait;
-}
-
-.status {
-    color: #73e9cf;
-    margin-top: 20px;
-}
-
-.results {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 20px;
-}
-
-.result-card {
-    background: #101b2d;
-    padding: 16px;
-    border-radius: 12px;
-    min-width: 0;
-}
-
-.result-card img {
-    width: 100%;
-    height: auto;
-    border-radius: 8px;
-    background: #000;
-}
-
-.download {
-    display: inline-block;
-    color: #70e9d0;
     margin-top: 12px;
 }
 
+button:disabled {
+    opacity: 0.5;
+    cursor: wait;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 20px;
+}
+
+.card {
+    background: #101e31;
+    padding: 16px;
+    border-radius: 12px;
+    border: 1px solid #243951;
+    min-width: 0;
+}
+
+.card img {
+    width: 100%;
+    border-radius: 8px;
+    background: #020812;
+}
+
+.card h3 {
+    margin-top: 5px;
+}
+
+a {
+    color: #54d6b2;
+    display: inline-block;
+    margin-top: 12px;
+}
+
+#status {
+    margin-top: 16px;
+    color: #54d6b2;
+    overflow-wrap: anywhere;
+}
+
 footer {
+    padding: 30px;
     text-align: center;
-    color: #71839e;
-    padding: 20px;
+    color: #8499b5;
 }
 </style>
 </head>
 
 <body>
-<div class="container">
 
 <header>
-    <div class="logo">FOCUS</div>
-    <h1>Fetal Ultrasound Segmentation</h1>
-    <p class="subtitle">
-        AI-assisted ultrasound foreground segmentation demonstration
-    </p>
+    <h1>FOCUS</h1>
+    <p>Fetal Ultrasound Cardiac and Thoracic Segmentation</p>
 </header>
 
-<section class="panel upload">
-    <h2>Upload Ultrasound Image</h2>
-    <p>Select an image to generate a predicted segmentation overlay.</p>
+<main>
 
-    <form id="form">
-        <input type="file" id="file" accept="image/*" required>
+<section class="panel">
+    <h2>AI Segmentation</h2>
+    <p>
+        Upload a fetal four-chamber ultrasound image to generate
+        cardiac and thorax segmentation masks.
+    </p>
+
+    <form id="uploadForm">
+        <input
+            type="file"
+            id="file"
+            accept="image/png,image/jpeg"
+            required
+        >
         <br>
-        <button id="submit" type="submit">Run Segmentation</button>
+        <button id="submitButton" type="submit">
+            Run Segmentation
+        </button>
     </form>
 
-    <div class="status" id="status"></div>
+    <div id="status"></div>
 </section>
 
-<section class="panel" id="results" style="display:none">
-    <h2>Prediction Results</h2>
+<section id="results" class="grid" style="display:none">
 
-    <div class="results">
-
-        <div class="result-card">
-            <h3>Original Ultrasound</h3>
-            <img id="original">
-        </div>
-
-        <div class="result-card">
-            <h3>Predicted Foreground Mask</h3>
-            <img id="mask">
-            <a class="download" id="maskDownload" download="foreground_mask.png">
-                Download mask
-            </a>
-        </div>
-
-        <div class="result-card">
-            <h3>Overlay Visualization</h3>
-            <img id="overlay">
-            <a class="download" id="overlayDownload" download="overlay.png">
-                Download overlay
-            </a>
-        </div>
-
+    <div class="card">
+        <h3>Original Ultrasound</h3>
+        <img id="original" alt="Original ultrasound">
     </div>
+
+    <div class="card">
+        <h3>Cardiac Mask</h3>
+        <img id="cardiac" alt="Cardiac segmentation mask">
+        <a id="cardiacDownload" download="cardiac_mask.png">
+            Download Cardiac Mask
+        </a>
+    </div>
+
+    <div class="card">
+        <h3>Thorax Mask</h3>
+        <img id="thorax" alt="Thorax segmentation mask">
+        <a id="thoraxDownload" download="thorax_mask.png">
+            Download Thorax Mask
+        </a>
+    </div>
+
+    <div class="card">
+        <h3>Combined Overlay</h3>
+        <img id="overlay" alt="Combined segmentation overlay">
+        <a id="overlayDownload" download="segmentation_overlay.png">
+            Download Overlay
+        </a>
+    </div>
+
 </section>
+
+</main>
 
 <footer>
-    FOCUS Research Demonstration · DeepLabV3-ResNet50
+    FOCUS | Research Demonstration | DeepLabV3-ResNet50
 </footer>
 
-</div>
-
 <script>
-const form = document.getElementById("form");
-const fileInput = document.getElementById("file");
-const statusBox = document.getElementById("status");
-const button = document.getElementById("submit");
+const form = document.getElementById("uploadForm");
+const statusText = document.getElementById("status");
+const submitButton = document.getElementById("submitButton");
 
 form.addEventListener("submit", async function(event) {
+
     event.preventDefault();
 
+    const fileInput = document.getElementById("file");
     const file = fileInput.files[0];
-    if (!file) return;
 
-    button.disabled = true;
-    statusBox.textContent = "Processing image. Please wait...";
+    if (!file) {
+        statusText.textContent = "Please select an image.";
+        return;
+    }
+
+    const originalURL = URL.createObjectURL(file);
+
+    document.getElementById("original").src = originalURL;
 
     const formData = new FormData();
     formData.append("file", file);
 
+    statusText.textContent = "Running model inference...";
+    submitButton.disabled = true;
+
     try {
+
         const response = await fetch("/predict", {
             method: "POST",
             body: formData
         });
 
-        if (!response.ok) {
-            const message = await response.text();
-            throw new Error(message);
-        }
-
         const data = await response.json();
 
-        document.getElementById("original").src =
-            URL.createObjectURL(file);
+        if (!response.ok) {
+            throw new Error(data.detail || "Prediction failed");
+        }
 
-        document.getElementById("mask").src =
-            data.mask_url;
+        document.getElementById("cardiac").src = data.cardiac_url;
+        document.getElementById("thorax").src = data.thorax_url;
+        document.getElementById("overlay").src = data.overlay_url;
 
-        document.getElementById("overlay").src =
-            data.overlay_url;
+        document.getElementById("cardiacDownload").href =
+            data.cardiac_url;
 
-        document.getElementById("maskDownload").href =
-            data.mask_url;
+        document.getElementById("thoraxDownload").href =
+            data.thorax_url;
 
         document.getElementById("overlayDownload").href =
             data.overlay_url;
 
-        document.getElementById("results").style.display = "block";
-        statusBox.textContent = "Segmentation completed.";
+        document.getElementById("results").style.display = "grid";
+
+        statusText.textContent = "Segmentation completed successfully.";
 
     } catch (error) {
-        statusBox.textContent = "Prediction failed: " + error.message;
+
+        statusText.textContent = "Error: " + error.message;
+
     } finally {
-        button.disabled = false;
+
+        submitButton.disabled = false;
     }
 });
 </script>
@@ -407,66 +481,82 @@ form.addEventListener("submit", async function(event) {
 
 
 # --------------------------------------------------
-# TEMPORARY RESULT STORAGE
+# Routes
 # --------------------------------------------------
-# In-memory cache is simple for a demo. Render may restart,
-# clearing cached results. For production, use persistent storage.
-RESULTS = {}
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    return HTML
 
 
-@app.get("/result/{result_id}/{kind}")
-async def get_result(result_id: str, kind: str):
-    item = RESULTS.get(result_id)
-
-    if item is None:
-        raise HTTPException(status_code=404, detail="Result expired.")
-
-    if kind not in ("mask", "overlay"):
-        raise HTTPException(status_code=404, detail="Unknown result type.")
-
-    return StreamingResponse(
-        io.BytesIO(item[kind]),
-        media_type="image/png"
-    )
-
-
-# --------------------------------------------------
-# API
-# --------------------------------------------------
 @app.get("/health")
 async def health():
-    return {
-        "status": "healthy",
-        "model": "DeepLabV3-ResNet50",
-        "device": "cpu"
-    }
+    return {"status": "ok", "model": "DeepLabV3-ResNet50"}
 
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
+
     image = await read_upload(file)
 
     try:
-        mask = predict_mask(image)
-        overlay = create_overlay(image, mask)
+        cardiac_mask, thorax_mask = predict_masks(image)
 
-        mask_buffer = array_to_png(mask)
-        overlay_buffer = array_to_png(overlay)
+        overlay = create_overlay(
+            image,
+            cardiac_mask,
+            thorax_mask
+        )
 
-        result_id = str(id(mask_buffer))
+        cardiac_png = mask_to_png(cardiac_mask).getvalue()
+        thorax_png = mask_to_png(thorax_mask).getvalue()
+        overlay_png = image_to_png(overlay).getvalue()
+
+        result_id = uuid.uuid4().hex
+
+        # Keep only the latest result to limit memory usage
+        RESULTS.clear()
 
         RESULTS[result_id] = {
-            "mask": mask_buffer.getvalue(),
-            "overlay": overlay_buffer.getvalue()
+            "cardiac": cardiac_png,
+            "thorax": thorax_png,
+            "overlay": overlay_png
         }
 
         return {
-            "mask_url": f"/result/{result_id}/mask",
+            "cardiac_url": f"/result/{result_id}/cardiac",
+            "thorax_url": f"/result/{result_id}/thorax",
             "overlay_url": f"/result/{result_id}/overlay"
         }
+
+    except HTTPException:
+        raise
 
     except Exception as exc:
         raise HTTPException(
             status_code=500,
             detail=f"Segmentation failed: {str(exc)}"
         )
+
+
+@app.get("/result/{result_id}/{kind}")
+async def get_result(result_id: str, kind: str):
+
+    if kind not in ["cardiac", "thorax", "overlay"]:
+        raise HTTPException(404, "Unknown result type.")
+
+    result = RESULTS.get(result_id)
+
+    if result is None:
+        raise HTTPException(
+            404,
+            "Result expired. Please upload the image again."
+        )
+
+    return StreamingResponse(
+        io.BytesIO(result[kind]),
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'inline; filename="{kind}.png"'
+        }
+    )
