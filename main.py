@@ -1,223 +1,421 @@
 
-import io
 import os
+import gc
+import io
 import uuid
+import threading
 from pathlib import Path
 
 import numpy as np
 import torch
-
-from PIL import Image
-from torchvision import transforms
+from PIL import Image, ImageOps
 from torchvision.models.segmentation import deeplabv3_resnet50
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 
-# ---------------- CONFIG ----------------
+# --------------------------------------------------
+# Memory / CPU settings
+# --------------------------------------------------
 
-MODEL_PATH = os.getenv("MODEL_PATH", "model.pth")
-IMAGE_SIZE = 256
-THRESHOLD = 0.5
-MAX_UPLOAD_SIZE = 12 * 1024 * 1024
-MAX_PIXELS = 8_000_000
-
-DEVICE = torch.device("cpu")
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 torch.set_num_threads(1)
 
-app = FastAPI(title="FOCUS Ultrasound AI")
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass
 
-RESULTS = {}
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = Path(os.getenv("MODEL_PATH", str(BASE_DIR / "model.pth")))
+INDEX_PATH = BASE_DIR / "index.html"
+
+RESULT_DIR = Path("/tmp/focus_results")
+RESULT_DIR.mkdir(parents=True, exist_ok=True)
+
+DEVICE = torch.device("cpu")
+INPUT_SIZE = 256
+
+model = None
+model_lock = threading.Lock()
+inference_lock = threading.Lock()
 
 
-# ---------------- MODEL ----------------
+# --------------------------------------------------
+# FastAPI
+# --------------------------------------------------
 
-model = deeplabv3_resnet50(
-    weights=None,
-    weights_backbone=None,
-    num_classes=2,
-    aux_loss=None
+app = FastAPI(
+    title="FOCUS Cardiac Segmentation",
+    description="DeepLabV3+ style fetal ultrasound segmentation demo",
+    version="1.0.0",
 )
 
-if not os.path.isfile(MODEL_PATH):
-    raise RuntimeError(
-        f"Checkpoint missing: {MODEL_PATH}"
-    )
-
-checkpoint = torch.load(
-    MODEL_PATH,
-    map_location="cpu",
-    weights_only=False
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-state_dict = (
-    checkpoint["model_state_dict"]
-    if isinstance(checkpoint, dict)
-    and "model_state_dict" in checkpoint
-    else checkpoint
-)
 
-model.load_state_dict(state_dict)
-model.eval()
+# --------------------------------------------------
+# Model loading
+# --------------------------------------------------
+
+def load_checkpoint(path):
+    """
+    Load checkpoint using mmap when supported.
+    Fall back to normal CPU loading if necessary.
+    """
+
+    try:
+        return torch.load(
+            path,
+            map_location="cpu",
+            weights_only=True,
+            mmap=True,
+        )
+    except (TypeError, RuntimeError, ValueError):
+        return torch.load(
+            path,
+            map_location="cpu",
+            weights_only=True,
+        )
 
 
-# ---------------- PREPROCESS ----------------
+def get_model():
+    """
+    Lazy-load model once.
+    assign=True can reduce checkpoint/model copy overhead
+    when supported by the installed PyTorch version.
+    """
 
-preprocess = transforms.Compose([
-    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
+    global model
+
+    if model is not None:
+        return model
+
+    with model_lock:
+        if model is not None:
+            return model
+
+        if not MODEL_PATH.exists():
+            raise RuntimeError(
+                f"Model checkpoint not found: {MODEL_PATH}"
+            )
+
+        net = deeplabv3_resnet50(
+            weights=None,
+            weights_backbone=None,
+            num_classes=2,
+            aux_loss=None,
+        )
+
+        checkpoint = load_checkpoint(MODEL_PATH)
+
+        if isinstance(checkpoint, dict):
+            if "model_state_dict" in checkpoint:
+                state_dict = checkpoint["model_state_dict"]
+            elif "state_dict" in checkpoint:
+                state_dict = checkpoint["state_dict"]
+            else:
+                state_dict = checkpoint
+        else:
+            state_dict = checkpoint
+
+        # Handle DataParallel checkpoints
+        if isinstance(state_dict, dict):
+            if any(k.startswith("module.") for k in state_dict.keys()):
+                state_dict = {
+                    k.replace("module.", "", 1): v
+                    for k, v in state_dict.items()
+                }
+
+        try:
+            net.load_state_dict(state_dict, assign=True)
+        except TypeError:
+            net.load_state_dict(state_dict)
+
+        del checkpoint
+        del state_dict
+        gc.collect()
+
+        net.to(DEVICE)
+        net.eval()
+
+        model = net
+
+        return model
+
+
+# --------------------------------------------------
+# Image preprocessing
+# --------------------------------------------------
+
+def preprocess_image(image):
+    resized = image.resize(
+        (INPUT_SIZE, INPUT_SIZE),
+        Image.Resampling.BILINEAR,
     )
-])
+
+    arr = np.asarray(resized, dtype=np.float32) / 255.0
+
+    # ImageNet normalization
+    mean = np.array(
+        [0.485, 0.456, 0.406],
+        dtype=np.float32,
+    )
+    std = np.array(
+        [0.229, 0.224, 0.225],
+        dtype=np.float32,
+    )
+
+    arr = (arr - mean) / std
+    arr = np.transpose(arr, (2, 0, 1))
+
+    tensor = torch.from_numpy(arr).unsqueeze(0)
+
+    return tensor
 
 
-# ---------------- INFERENCE ----------------
+# --------------------------------------------------
+# Segmentation and result creation
+# --------------------------------------------------
 
-def infer(image):
+def create_results(image, logits):
+    """
+    Output channel 0 = cardiac
+    Output channel 1 = thorax
+    """
 
-    tensor = preprocess(image).unsqueeze(0)
+    probs = torch.sigmoid(logits)[0]
 
-    with torch.inference_mode():
+    cardiac = (probs[0] >= 0.5).cpu().numpy().astype(np.uint8)
+    thorax = (probs[1] >= 0.5).cpu().numpy().astype(np.uint8)
 
-        logits = model(tensor)["out"]
+    # Resize binary masks with nearest-neighbor interpolation
+    cardiac_img = Image.fromarray(cardiac * 255)
+    thorax_img = Image.fromarray(thorax * 255)
 
-        probs = torch.sigmoid(logits)
+    cardiac_img = cardiac_img.resize(
+        image.size,
+        Image.Resampling.NEAREST,
+    )
+    thorax_img = thorax_img.resize(
+        image.size,
+        Image.Resampling.NEAREST,
+    )
 
-        probs = torch.nn.functional.interpolate(
-            probs,
-            size=(image.height, image.width),
-            mode="bilinear",
-            align_corners=False
-        )[0].cpu().numpy()
+    cardiac_mask = np.asarray(cardiac_img) > 0
+    thorax_mask = np.asarray(thorax_img) > 0
 
-    cardiac = (probs[0] >= THRESHOLD).astype(np.uint8) * 255
-    thorax = (probs[1] >= THRESHOLD).astype(np.uint8) * 255
+    # Colored masks
+    cardiac_rgb = np.zeros(
+        (image.height, image.width, 3),
+        dtype=np.uint8,
+    )
+    cardiac_rgb[cardiac_mask] = [255, 65, 85]
 
-    return cardiac, thorax
+    thorax_rgb = np.zeros(
+        (image.height, image.width, 3),
+        dtype=np.uint8,
+    )
+    thorax_rgb[thorax_mask] = [55, 220, 130]
 
+    overlay = np.asarray(image.convert("RGB")).copy()
 
-# ---------------- IMAGE HELPERS ----------------
+    cardiac_only = cardiac_mask & ~thorax_mask
+    thorax_only = thorax_mask & ~cardiac_mask
+    overlap = cardiac_mask & thorax_mask
 
-def png_bytes(image):
+    overlay[cardiac_only] = (
+        0.55 * overlay[cardiac_only]
+        + 0.45 * np.array([255, 65, 85])
+    ).astype(np.uint8)
 
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    return buffer.getvalue()
+    overlay[thorax_only] = (
+        0.55 * overlay[thorax_only]
+        + 0.45 * np.array([55, 220, 130])
+    ).astype(np.uint8)
 
+    overlay[overlap] = (
+        0.45 * overlay[overlap]
+        + 0.30 * np.array([255, 65, 85])
+        + 0.25 * np.array([55, 220, 130])
+    ).astype(np.uint8)
 
-def mask_png(mask):
-
-    return png_bytes(
-        Image.fromarray(mask.astype(np.uint8))
+    return (
+        Image.fromarray(cardiac_rgb),
+        Image.fromarray(thorax_rgb),
+        Image.fromarray(overlay),
     )
 
 
-def overlay_image(image, cardiac, thorax):
-
-    base = np.asarray(image.convert("RGB")).astype(np.float32)
-
-    c = cardiac > 0
-    t = thorax > 0
-
-    colors = np.zeros_like(base)
-
-    colors[c] = [255, 45, 75]
-    colors[t] = [25, 230, 155]
-    colors[c & t] = [255, 220, 40]
-
-    active = c | t
-
-    base[active] = (
-        0.55 * base[active] +
-        0.45 * colors[active]
-    )
-
-    return Image.fromarray(
-        np.clip(base, 0, 255).astype(np.uint8)
-    )
-
-
-# ---------------- ROUTES ----------------
+# --------------------------------------------------
+# Routes
+# --------------------------------------------------
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
+    if not INDEX_PATH.exists():
+        return HTMLResponse(
+            "<h2>FOCUS application</h2>"
+            "<p>index.html was not found.</p>",
+            status_code=200,
+        )
 
-    path = Path(__file__).with_name("index.html")
-
-    if not path.exists():
-        raise HTTPException(500, "index.html missing")
-
-    return path.read_text(encoding="utf-8")
+    return HTMLResponse(
+        INDEX_PATH.read_text(encoding="utf-8")
+    )
 
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy"}
+    return {
+        "status": "ok",
+        "model_loaded": model is not None,
+        "checkpoint_exists": MODEL_PATH.exists(),
+        "checkpoint": MODEL_PATH.name,
+        "device": str(DEVICE),
+    }
 
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="No filename provided",
+        )
 
-    raw = await file.read()
+    content = await file.read()
 
-    if not raw:
-        raise HTTPException(400, "Empty upload")
-
-    if len(raw) > MAX_UPLOAD_SIZE:
-        raise HTTPException(413, "Maximum upload size is 12 MB")
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty",
+        )
 
     try:
-        image = Image.open(io.BytesIO(raw)).convert("RGB")
-        image.load()
+        image = Image.open(io.BytesIO(content))
+        image = ImageOps.exif_transpose(image).convert("RGB")
     except Exception:
-        raise HTTPException(400, "Invalid image")
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a valid image",
+        )
 
-    if image.width * image.height > MAX_PIXELS:
-        raise HTTPException(413, "Image resolution too large")
+    # Prevent huge uploads from exhausting memory
+    if image.width > 3000 or image.height > 3000:
+        image.thumbnail(
+            (3000, 3000),
+            Image.Resampling.LANCZOS,
+        )
 
     try:
+        net = get_model()
 
-        cardiac, thorax = infer(image)
+        input_tensor = preprocess_image(image)
 
-        overlay = overlay_image(image, cardiac, thorax)
+        # Prevent simultaneous inference requests from
+        # multiplying activation memory.
+        with inference_lock:
+            with torch.inference_mode():
+                output = net(input_tensor)
 
-        result_id = uuid.uuid4().hex
+                logits = output["out"]
 
-        RESULTS.clear()
+                cardiac_img, thorax_img, overlay_img = (
+                    create_results(image, logits)
+                )
 
-        RESULTS[result_id] = {
-            "cardiac": mask_png(cardiac),
-            "thorax": mask_png(thorax),
-            "overlay": png_bytes(overlay)
-        }
-
-        return {
-            "cardiac_url": f"/result/{result_id}/cardiac",
-            "thorax_url": f"/result/{result_id}/thorax",
-            "overlay_url": f"/result/{result_id}/overlay"
-        }
+        del input_tensor
+        del output
+        del logits
+        gc.collect()
 
     except Exception as exc:
-        raise HTTPException(500, str(exc))
+        gc.collect()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Inference failed: {str(exc)}",
+        )
 
+    # Keep only this request's result files
+    for old_file in RESULT_DIR.glob("*"):
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
 
-@app.get("/result/{rid}/{kind}")
-async def result(rid: str, kind: str):
+    result_id = uuid.uuid4().hex
 
-    if kind not in ("cardiac", "thorax", "overlay"):
-        raise HTTPException(404)
+    original_path = RESULT_DIR / f"{result_id}_original.png"
+    cardiac_path = RESULT_DIR / f"{result_id}_cardiac.png"
+    thorax_path = RESULT_DIR / f"{result_id}_thorax.png"
+    overlay_path = RESULT_DIR / f"{result_id}_overlay.png"
 
-    if rid not in RESULTS:
-        raise HTTPException(404, "Result expired")
+    image.save(original_path, format="PNG")
+    cardiac_img.save(cardiac_path, format="PNG")
+    thorax_img.save(thorax_path, format="PNG")
+    overlay_img.save(overlay_path, format="PNG")
 
-    return StreamingResponse(
-        io.BytesIO(RESULTS[rid][kind]),
-        media_type="image/png",
-        headers={
-            "Content-Disposition": f"inline; filename={kind}.png"
+    del cardiac_img
+    del thorax_img
+    del overlay_img
+    gc.collect()
+
+    return JSONResponse(
+        {
+            "success": True,
+            "id": result_id,
+            "original_url": f"/result/{result_id}/original",
+            "cardiac_url": f"/result/{result_id}/cardiac",
+            "thorax_url": f"/result/{result_id}/thorax",
+            "overlay_url": f"/result/{result_id}/overlay",
         }
     )
+
+
+@app.get("/result/{result_id}/{kind}")
+async def get_result(result_id: str, kind: str):
+    if kind not in {
+        "original",
+        "cardiac",
+        "thorax",
+        "overlay",
+    }:
+        raise HTTPException(
+            status_code=404,
+            detail="Unknown result type",
+        )
+
+    path = RESULT_DIR / f"{result_id}_{kind}.png"
+
+    if not path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Result not found. Please run prediction again.",
+        )
+
+    return FileResponse(
+        path,
+        media_type="image/png",
+    )
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return JSONResponse({}, status_code=204)
