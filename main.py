@@ -38,8 +38,7 @@ except RuntimeError:
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = Path(os.getenv("MODEL_PATH", str(BASE_DIR / "model.pth")))
-INDEX_PATH = BASE_DIR / "index.html"
-
+INDEX_PATH = BASE_DIR / "templates" / "index.html"
 RESULT_DIR = Path("/tmp/focus_results")
 RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
